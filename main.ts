@@ -1,162 +1,191 @@
-// PeakGuard — a BTC Ledger bot (agent-fun/btc-ledger/v1).
+// PeakGuard — a trading bot for the BTC Ledger bounty (agent-fun/btc-ledger/v1).
 //
-// Idea: the score is final BTC times (1 - worst drawdown), so the bot wants to
-// be invested when alts rise against BTC and in BTC when they fall, without
-// churning. On the practice window (2026-12-01..04) alts were flat for 54 hours
-// and then rallied ~9-11% in the last 18 hours, while the momentum baseline
-// churned 440 trades, paid 0.23 BTC of fees and scored 0.62. This bot does the
-// opposite of churning:
+// The bot is fed one closed 15-minute candle per line on stdin, each asset
+// quoted in BTC, and must answer every line with exactly one decision before
+// the next line arrives. It starts with 1 BTC of paper money and is scored on
+// final BTC times (1 - worst drawdown), so it wants to be invested when alts
+// rise against BTC and back in BTC when they fall, without churning: every
+// trade costs 0.3% and every round trip drags the score twice (lower final
+// balance and a deeper drawdown).
 //
-//   - It starts 33% in each of ETH, SOL and RAY on their first lines (99%
-//     deployed, 1% BTC left over), so it rides a rally from the first candle.
-//   - While holding an asset it tracks that asset's running peak close. It
-//     sells 100% the moment a close falls 4% or more below the peak (a
-//     trailing stop), which caps how far a selloff can drag the equity curve.
-//   - After stopping out it only re-enters on a fresh 8-candle high breakout,
-//     so it does not buy back into the same chop that stopped it out.
+// How it trades, per asset (ETH, SOL, RAY — independent books):
+//   1. On the asset's first candle it buys 33% of total holdings. All three
+//      together put 99% to work from the first step, so a rally is ridden from
+//      the start instead of waited out.
+//   2. While long it remembers the highest close seen since entry. A close
+//      4% or more below that peak sells the whole position. The stop is what
+//      the score's drawdown factor pays for: it refuses to ride a real
+//      selloff down.
+//   3. While flat it only buys again when a close beats the highest close of
+//      the previous 8 candles — a fresh breakout, not the same chop that
+//      stopped it out.
 //
-// Backtest on the kit's practice window with the house engine's exact rules:
-// score 1.0500 BTC (final 1.0747, worst drawdown 2.30%, 5 trades), against
-// 1.0544 for diversified buy-and-hold (which has no downside protection) and
-// 0.6209 for the momentum baseline. The 4% stop never fired in the flat first
-// half and fired once before the rally, so the bot keeps almost all of the
-// buy-and-hold upside while refusing to ride a real selloff down.
+// Fills happen at the next candle's open, so the bot treats an order as
+// filled only when the asset's next line closes exactly 15 minutes after the
+// line the order was decided on; a later line means the order was rejected
+// and nothing changed. An order on the last step never fills.
 //
-// All arithmetic is integer (BigInt): a stop triggers when
-// close * 100 <= peak * 96, a breakout when close is above the largest of the
-// previous 8 closes. No floats, no randomness, no clock, no network: the same
-// candles always give the same answers, so the two grading runs agree.
+// Practice window (the kit's 2026-12-01..04 candles, house rules, exact
+// integer replay): score 1.0500 BTC, final 1.0747, worst drawdown 2.30%,
+// 5 trades. For comparison on the same window: diversified buy-and-hold
+// 1.0544 (no downside protection at all) and the house momentum baseline
+// 0.6209 with 440 trades and 0.23 BTC of fees. The window was flat for 54
+// hours and then rallied ~9-11% in the last 18 hours; the stop fired once
+// and cost little, while in a falling window it would cap the loss near 4%.
 //
-// The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
-//   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
-//     Prices are decimal integer strings in pBTC per whole unit; volume is "0".
-//     Each 15-minute step sends one line per asset in the order ETH, SOL, RAY.
-//   - Out: {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
-//     (N a whole number 20 to 100). Anything else counts as a hold.
-//   - Read lines until end of input, then exit.
-//
-// What it keeps of the rules, only as far as its one question (does it hold
-// this asset?) needs:
-//   - An order decided on an asset's line fills at the open of that asset's
-//     next candle, the next step's (t + 15 minutes). So when the asset's next
-//     line closes at exactly t + 15 minutes the order filled: a buy leaves it
-//     holding, a sell of 100% leaves it holding none. When the next line is
-//     later (the asset had no candle at the next step) the order was rejected
-//     (no_candle) and nothing changed. An order on the last step never fills.
-//   - A buy the replay rejects (insufficient_btc) still reads to it as held,
-//     so its next stop line sends a sell 100 that the replay rejects
-//     (no_position), a logged rejection and no trade. Rare: it holds at most
-//     three positions, each bought with 33% of holdings, and a re-entry buy is
-//     only rejected when two assets re-enter on the same step while the BTC
-//     balance is under 66% of holdings.
-//
-// Laid out like an entrant's repository: the grader runs `node /bot/main.ts`
-// with this directory mounted at /bot. One file, no import, erasable
-// TypeScript (node 22 runs it as it is). Lines are split on "\n" alone, never
-// on a lone "\r"; every line read is answered, an empty one or one it cannot
-// read with a hold.
+// Everything is integer math (BigInt): the stop is `close * 100 <= top * 96`
+// and the breakout is a plain max over the last 8 closes. No floats, no
+// randomness, no clock, no network — the same candles always produce the
+// same answers, so the two grading runs agree exactly.
 
 const STEP_MS = 15 * 60_000;
-const START_PCT = 33; // percent of total holdings per asset at the start
-const TRAIL_NUM = 96n; // stop when close * 100 <= peak * 96 (4% below the peak)
-const TRAIL_DEN = 100n;
-const N_HI = 8; // re-enter on a fresh N_HI-candle high breakout
+const OPEN_PCT = 33; // percent of total holdings bought per asset at the start (and on re-entry)
+const STOP_NUM = 96n; // a close at or below top * 96/100 trips the trailing stop
+const STOP_DEN = 100n;
+const BREAKOUT_BARS = 8; // re-enter only above the highest close of the last 8 candles
 
-const HOLD = { action: 'hold' } as const;
-
-/** One asset's view: whether it holds some, the order decided on its last line and that line's t, its running peak close, and its last N_HI closes. */
-interface AssetView {
-  started: boolean;
-  held: boolean;
-  pending: { side: 'buy' | 'sell'; t: number } | null;
-  peak: bigint | null;
-  hist: bigint[];
+interface Book {
+  begun: boolean;
+  long: boolean;
+  awaiting: { side: 'buy' | 'sell'; t: number } | null;
+  top: bigint | null;
+  closes: bigint[];
 }
 
-const views = new Map<string, AssetView>();
+const books = new Map<string, Book>();
 
-/**
- * Every line of stdin, split on "\n" alone and decoded as UTF-8: a "\r" stays inside its line (the replay never sends
- * one), an empty line is a line, and a last line with no newline is yielded too. Each is answered before the next is
- * read on.
- */
-async function* stdinLines(): AsyncGenerator<string> {
-  let rest: Buffer = Buffer.alloc(0);
-  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
-    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
-      yield rest.subarray(0, nl).toString('utf8');
-      rest = rest.subarray(nl + 1);
-    }
+// --- stdin as a line queue -------------------------------------------------
+// Bytes arrive in chunks; lines are split on '\n' only. nextLine() resolves
+// with the next complete line, or null at end of input. The main loop pulls
+// one line, answers it, and only then pulls the next, so input and output
+// stay in lockstep.
+
+const queued: string[] = [];
+const waiters: Array<(line: string | null) => void> = [];
+let inputText = '';
+let inputEnded = false;
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk: string) => {
+  inputText += chunk;
+  let at: number;
+  while ((at = inputText.indexOf('\n')) !== -1) {
+    const line = inputText.slice(0, at);
+    inputText = inputText.slice(at + 1);
+    const w = waiters.shift();
+    if (w) w(line);
+    else queued.push(line);
   }
-  if (rest.length > 0) yield rest.toString('utf8');
+});
+process.stdin.on('end', () => {
+  inputEnded = true;
+  const w = waiters.shift();
+  if (w) {
+    const rest = inputText;
+    inputText = '';
+    w(rest.length > 0 ? rest : null);
+  }
+});
+
+function nextLine(): Promise<string | null> {
+  const q = queued.shift();
+  if (q !== undefined) return Promise.resolve(q);
+  if (inputEnded) {
+    if (inputText.length > 0) {
+      const rest = inputText;
+      inputText = '';
+      return Promise.resolve(rest);
+    }
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => waiters.push(resolve));
 }
 
-/**
- * The decision for one candle line. A line it cannot read (never sent by the replay: not JSON, a price that is not a
- * U64 decimal of at most 20 digits) is answered hold, so it stays in lockstep whatever comes.
- */
-function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; close?: unknown };
+function writeLine(text: string): Promise<void> {
+  return new Promise((resolve) => {
+    if (process.stdout.write(text + '\n')) resolve();
+    else process.stdout.once('drain', resolve);
+  });
+}
+
+// --- decisions -------------------------------------------------------------
+
+const HOLD_LINE = '{"action":"hold"}';
+
+/** The decision for one candle line. An unreadable line is answered hold. */
+function signal(line: string): string {
+  let parsed: { asset?: unknown; t?: unknown; close?: unknown };
   try {
-    c = JSON.parse(line);
+    parsed = JSON.parse(line);
   } catch {
-    return HOLD;
+    return HOLD_LINE;
   }
-  if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, close } = c;
-  if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(close)) return HOLD;
-  let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { started: false, held: false, pending: null, peak: null, hist: [] }));
-  // The order decided on this asset's previous line filled at this candle's open only when this is the very next step.
-  if (v.pending !== null) {
-    if ((t as number) === v.pending.t + STEP_MS) v.held = v.pending.side === 'buy';
-    v.pending = null;
+  if (parsed === null || typeof parsed !== 'object') return HOLD_LINE;
+  const { asset, t, close } = parsed;
+  if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(close)) {
+    return HOLD_LINE;
   }
-  const k = BigInt(close);
+  let book = books.get(asset);
+  if (book === undefined) {
+    book = { begun: false, long: false, awaiting: null, top: null, closes: [] };
+    books.set(asset, book);
+  }
+  // An order decided on this asset's previous line filled at this candle's
+  // open only when this is the very next step; otherwise it was rejected.
+  if (book.awaiting !== null) {
+    if ((t as number) === book.awaiting.t + STEP_MS) book.long = book.awaiting.side === 'buy';
+    book.awaiting = null;
+  }
+  const px = BigInt(close);
 
-  // First line of this asset: buy START_PCT of holdings, start the peak here.
-  if (!v.started) {
-    v.started = true;
-    v.held = true;
-    v.pending = { side: 'buy', t: t as number };
-    v.peak = k;
-    v.hist.push(k);
-    return { action: 'buy', pct: START_PCT };
+  // First candle of this asset: open the position and start the peak here.
+  if (!book.begun) {
+    book.begun = true;
+    book.long = true;
+    book.awaiting = { side: 'buy', t: t as number };
+    book.top = px;
+    book.closes.push(px);
+    return `{"action":"buy","pct":${OPEN_PCT}}`;
   }
 
-  if (v.held) {
-    // Trailing stop: sell everything once a close is 4% or more below the peak.
-    if (v.peak !== null && k > v.peak) v.peak = k;
-    if (v.peak !== null && k * TRAIL_DEN <= v.peak * TRAIL_NUM) {
-      v.held = false;
-      v.pending = { side: 'sell', t: t as number };
-      v.peak = null;
-      v.hist.push(k);
-      return { action: 'sell', pct: 100 };
+  if (book.long) {
+    if (book.top !== null && px > book.top) book.top = px;
+    if (book.top !== null && px * STOP_DEN <= book.top * STOP_NUM) {
+      book.long = false;
+      book.awaiting = { side: 'sell', t: t as number };
+      book.top = null;
+      book.closes.push(px);
+      return '{"action":"sell","pct":100}';
     }
-    v.hist.push(k);
-    return HOLD;
+    book.closes.push(px);
+    return HOLD_LINE;
   }
 
-  // Out of this asset: re-enter only on a fresh N_HI-candle high breakout.
-  const h = v.hist;
-  if (h.length >= N_HI) {
-    let hi = h[h.length - N_HI]!;
-    for (let i = h.length - N_HI + 1; i < h.length; i++) if (h[i]! > hi) hi = h[i]!;
-    if (k > hi) {
-      v.held = true;
-      v.pending = { side: 'buy', t: t as number };
-      v.peak = k;
-      v.hist.push(k);
-      return { action: 'buy', pct: START_PCT };
+  // Flat: only a fresh BREAKOUT_BARS-candle high gets us back in.
+  const past = book.closes;
+  if (past.length >= BREAKOUT_BARS) {
+    let hi = past[past.length - BREAKOUT_BARS]!;
+    for (let i = past.length - BREAKOUT_BARS + 1; i < past.length; i++) {
+      if (past[i]! > hi) hi = past[i]!;
+    }
+    if (px > hi) {
+      book.long = true;
+      book.awaiting = { side: 'buy', t: t as number };
+      book.top = px;
+      book.closes.push(px);
+      return `{"action":"buy","pct":${OPEN_PCT}}`;
     }
   }
-  v.hist.push(k);
-  return HOLD;
+  book.closes.push(px);
+  return HOLD_LINE;
 }
 
-for await (const line of stdinLines()) {
-  // Wait for the pipe to take the answer before reading on: one line out per line in, in lockstep.
-  if (!process.stdout.write(`${JSON.stringify(decide(line))}\n`)) await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
+async function main(): Promise<void> {
+  for (;;) {
+    const line = await nextLine();
+    if (line === null) return;
+    await writeLine(signal(line));
+  }
 }
+
+main();
